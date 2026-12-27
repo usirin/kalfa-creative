@@ -3,9 +3,13 @@
   "private": true,
   "license": "MIT",
   "workspaces": ["packages/*"],
+  "keywords": ["pi-package"],
+  "pi": { "extensions": ["./packages/pi-ears/index.js", "./packages/pi-music-studio/index.js"] },
   "engines": { "node": ">=22" },
   "scripts": {
     "test": "node --test",
+    "check:ears": "node packages/pi-ears/scripts/check.mjs",
+    "build:capture": "sh packages/ableton-mcp/native/build.sh",
     "probe": "node packages/pi-ears/scripts/probe.mjs"
   }
 }
