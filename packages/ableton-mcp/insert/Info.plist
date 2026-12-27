@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>KalfaTap</string>
+  <key>CFBundleIdentifier</key><string>com.kalfa.tap</string>
+  <key>CFBundleName</key><string>Kalfa Tap</string>
+  <key>CFBundlePackageType</key><string>BNDL</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>AudioComponents</key>
+  <array>
+    <dict>
+      <key>name</key><string>Kalfa: Kalfa Tap</string>
+      <key>description</key><string>Stereo passthrough tap</string>
+      <key>factoryFunction</key><string>KalfaTapFactory</string>
+      <key>type</key><string>aufx</string>
+      <key>subtype</key><string>KTap</string>
+      <key>manufacturer</key><string>Klfa</string>
+      <key>version</key><integer>65536</integer>
+    </dict>
+  </array>
+</dict>
+</plist>

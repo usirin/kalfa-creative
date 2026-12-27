@@ -8,8 +8,13 @@
   "engines": { "node": ">=22" },
   "scripts": {
     "test": "node --test",
+    "check:code-mode": "node packages/ableton-mcp/scripts/check-code-mode.mjs",
     "check:ears": "node packages/pi-ears/scripts/check.mjs",
     "build:capture": "sh packages/ableton-mcp/native/build.sh",
+    "build:tap": "sh packages/ableton-mcp/insert/build.sh",
+    "check:tap": "npm run build:tap && node packages/ableton-mcp/insert/check.mjs",
+    "check:studio": "KALFA_TEST_INSERT=1 node --test packages/pi-music-studio/test/insert-flow.test.mjs",
+    "check:automation": "python3 -B -m unittest discover -s packages/ableton-mcp/automation",
     "probe": "node packages/pi-ears/scripts/probe.mjs"
   }
 }

@@ -3,6 +3,8 @@
 #import <CoreAudio/CATapDescription.h>
 #import <CoreAudio/HostTime.h>
 #include <errno.h>
+#include <inttypes.h>
+#include <mach/mach_time.h>
 #include <math.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -20,6 +22,11 @@ static unsigned duration(const char *s) {
     unsigned n = *s++ - '0';
     if (*s >= '0' && *s <= '9') n = n * 10 + (*s++ - '0');
     return !*s && n <= MaxSeconds ? n : 0;
+}
+
+static unsigned parseCapture(int argc, char **argv, bool *timed) {
+    *timed = argc == 3 && !strcmp(argv[1], "--timed");
+    return *timed ? duration(argv[2]) : argc == 2 ? duration(argv[1]) : 0;
 }
 
 // Node child-process pipes on macOS can be Unix socket pairs.
@@ -45,10 +52,10 @@ static WaveHeader header(uint32_t rate, uint32_t frames) {
                         16, 1, 2, rate, rate * 4, 4, 16, {'d','a','t','a'}, frames * 4};
 }
 
-static bool sendBytes(const void *data, size_t size) {
+static bool sendBytes(int fd, const void *data, size_t size) {
     const uint8_t *p = data;
     while (size) {
-        ssize_t n = write(STDOUT_FILENO, p, size);
+        ssize_t n = write(fd, p, size);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         p += n;
@@ -60,9 +67,9 @@ static bool sendBytes(const void *data, size_t size) {
 enum { Collecting, Complete, BadTime, BadBuffer, BadSample, Silent };
 typedef struct {
     int16_t *pcm;
-    unsigned target, frames, rate;
+    unsigned target, frames, rate, lastCount;
     bool planar, signal;
-    double ticksPerFrame, nextSample;
+    double ticksPerFrame, nextSample, maxDriftFrames;
     uint64_t firstHost, lastHost;
     atomic_int result;
 } Capture;
@@ -70,15 +77,17 @@ _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "callback needs lock-free publication"
 
 static int append(Capture *c, const AudioBufferList *in, const AudioTimeStamp *t) {
     const unsigned flags = kAudioTimeStampSampleHostTimeValid;
-    if (!t || (t->mFlags & flags) != flags || !isfinite(t->mSampleTime) ||
+    if (!isfinite(c->ticksPerFrame) || c->ticksPerFrame <= 0 ||
+        !t || (t->mFlags & flags) != flags || !isfinite(t->mSampleTime) ||
         fabs(t->mSampleTime) >= 0x1p52 || (int64_t)t->mSampleTime != t->mSampleTime ||
         t->mHostTime <= c->lastHost || ((t->mFlags & kAudioTimeStampRateScalarValid) &&
         (!isfinite(t->mRateScalar) || t->mRateScalar <= 0))) return BadTime;
     if (!c->frames) c->firstHost = t->mHostTime;
     // Require exact sample continuity. Allow clock drift in the independent host clock.
     double elapsed = (t->mHostTime - c->firstHost) / c->ticksPerFrame;
-    if ((c->frames && t->mSampleTime != c->nextSample) ||
-        fabs(elapsed - c->frames) > c->rate * 0.002 + c->frames * 0.005) return BadTime;
+    double drift = fabs(elapsed - c->frames);
+    if ((c->frames && t->mSampleTime != c->nextSample) || !isfinite(drift) ||
+        drift > c->rate * 0.002 + c->frames * 0.005) return BadTime;
 
     unsigned stride = c->planar ? 1 : 2;
     if (!in || in->mNumberBuffers != (c->planar ? 2u : 1u)) return BadBuffer;
@@ -105,6 +114,8 @@ static int append(Capture *c, const AudioBufferList *in, const AudioTimeStamp *t
     c->frames += count;
     c->nextSample = t->mSampleTime + count;
     c->lastHost = t->mHostTime;
+    c->lastCount = count;
+    if (drift > c->maxDriftFrames) c->maxDriftFrames = drift;
     if (c->frames < c->target) return Collecting;
     return c->signal ? Complete : Silent;
 }
@@ -124,7 +135,7 @@ static bool property(AudioObjectID object, AudioObjectPropertySelector key, void
     return !AudioObjectGetPropertyData(object, &addr, 0, NULL, &n, value) && n == size;
 }
 
-static AudioObjectID liveProcess(void) {
+static AudioObjectID liveProcess(pid_t *verifiedPID) {
     NSString *bundle = @"com.ableton.live";
     NSArray<NSRunningApplication *> *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:bundle];
     if (apps.count != 1 || apps.firstObject.terminated) return 0;
@@ -132,13 +143,17 @@ static AudioObjectID liveProcess(void) {
     AudioObjectPropertyAddress addr = {kAudioHardwarePropertyTranslatePIDToProcessObject,
         kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
     AudioObjectID process = 0;
+    pid_t audioPID = 0;
     UInt32 size = sizeof(process), running = 0;
     CFStringRef name = NULL;
     if (pid <= 0 || AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, sizeof(pid), &pid,
         &size, &process) || size != sizeof(process) || !process ||
+        !property(process, kAudioProcessPropertyPID, &audioPID, sizeof(audioPID)) || audioPID != pid ||
         !property(process, kAudioProcessPropertyIsRunningOutput, &running, sizeof(running)) || !running ||
         !property(process, kAudioProcessPropertyBundleID, &name, sizeof(name))) return 0;
-    return [bundle isEqualToString:CFBridgingRelease(name)] ? process : 0;
+    if (![bundle isEqualToString:CFBridgingRelease(name)]) return 0;
+    *verifiedPID = pid;
+    return process;
 }
 
 static bool validFormat(AudioStreamBasicDescription f) {
@@ -165,8 +180,44 @@ static bool inputFormat(AudioObjectID tap, AudioObjectID device, AudioStreamBasi
         source.mSampleRate == rate && rate == format->mSampleRate;
 }
 
-static const char *capture(unsigned seconds) {
-    AudioObjectID process = liveProcess();
+static bool hostClock(mach_timebase_info_data_t *base, double frequency) {
+    if (mach_timebase_info(base) != KERN_SUCCESS || !base->numer || !base->denom ||
+        !isfinite(frequency) || frequency <= 0) return false;
+    double expected = (double)NSEC_PER_SEC * base->denom / base->numer;
+    uint64_t before = mach_absolute_time();
+    uint64_t host = AudioGetCurrentHostTime();
+    return before && before <= host && host <= mach_absolute_time() &&
+        fabs(frequency - expected) <= expected * 1e-9;
+}
+
+// firstNs (inclusive) and endNs (exclusive) are decimal strings of mach_absolute_time
+// in nanoseconds, the macOS Node process.hrtime.bigint() timebase, not CLOCK_MONOTONIC.
+static int formatTiming(char *line, size_t size, const Capture *c, mach_timebase_info_data_t base,
+                        uint64_t startNs, uint64_t stopNs, pid_t pid) {
+    if (!base.numer || !base.denom || !startNs || stopNs <= startNs || pid <= 0 ||
+        c->rate < 8000 || c->rate > MaxRate || c->frames != c->target ||
+        c->frames > c->rate * MaxSeconds || !c->lastCount || c->lastCount > c->frames ||
+        !c->firstHost || c->lastHost < c->firstHost ||
+        !isfinite(c->maxDriftFrames) || c->maxDriftFrames < 0 ||
+        c->maxDriftFrames > c->rate * 0.002 + c->frames * 0.005) return 0;
+
+    // Keep fractional ticks until the final division. Products fit in 64+32+18 bits.
+    __uint128_t first = (__uint128_t)c->firstHost * base.numer / base.denom;
+    __uint128_t last = (__uint128_t)c->lastHost * base.numer;
+    __uint128_t end = (last * c->rate + (__uint128_t)c->lastCount * NSEC_PER_SEC * base.denom)
+        / ((uint64_t)base.denom * c->rate);
+    // Input packets must not come from the future or lie wholly before device start.
+    if (!first || end <= first || end > UINT64_MAX || last / base.denom > stopNs || end <= startNs) return 0;
+    uint64_t drift = (uint64_t)llround(c->maxDriftFrames * NSEC_PER_SEC / c->rate);
+    int n = snprintf(line, size, "TIMING {\"firstNs\":\"%" PRIu64 "\",\"endNs\":\"%" PRIu64
+                     "\",\"rate\":%u,\"frames\":%u,\"maxDriftNs\":%" PRIu64 ",\"pid\":%d}\n",
+                     (uint64_t)first, (uint64_t)end, c->rate, c->frames, drift, pid);
+    return n > 0 && (size_t)n < size ? n : 0;
+}
+
+static const char *capture(unsigned seconds, bool timed) {
+    pid_t pid, finalPID;
+    AudioObjectID process = liveProcess(&pid);
     if (!process) return "expected exactly one running Ableton Live with active audio output";
     CATapDescription *desc = [[CATapDescription alloc] initStereoMixdownOfProcesses:@[@(process)]];
     desc.privateTap = YES;
@@ -194,20 +245,32 @@ static const char *capture(unsigned seconds) {
     if (!inputFormat(tap, device, &format)) goto destroyDevice;
     c.rate = (unsigned)format.mSampleRate;
     c.planar = format.mFormatFlags & kAudioFormatFlagIsNonInterleaved;
-    c.ticksPerFrame = AudioGetHostClockFrequency() / c.rate;
-    if (!isfinite(c.ticksPerFrame) || c.ticksPerFrame <= 0) goto destroyDevice;
+    error = "invalid host clock";
+    mach_timebase_info_data_t base = {0};
+    double frequency = AudioGetHostClockFrequency();
+    c.ticksPerFrame = frequency / c.rate;
+    if (!isfinite(c.ticksPerFrame) || c.ticksPerFrame <= 0 ||
+        (timed && !hostClock(&base, frequency))) goto destroyDevice;
     c.target = c.rate * seconds;
     c.pcm = pcm;
     memset(pcm, 0, c.target * 4);
     error = "cannot register audio callback";
     if (AudioDeviceCreateIOProcID(device, receive, &c, &proc)) goto destroyDevice;
     error = "cannot start Live capture; check system audio permission";
+    uint64_t startNs = timed ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     if (AudioDeviceStart(device, proc)) goto destroyProc;
-    uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) + (seconds + 2) * NSEC_PER_SEC;
-    while (c.result == Collecting && clock_gettime_nsec_np(CLOCK_MONOTONIC) < deadline) usleep(5000);
+    bool ready = !timed || sendBytes(STDERR_FILENO, "READY\n", 6);
+    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    while (ready && c.result == Collecting && clock_gettime_nsec_np(CLOCK_MONOTONIC) - start <
+           (seconds + 2) * NSEC_PER_SEC) usleep(5000);
     int result = c.result;
     error = "cannot stop Live capture";
     if (AudioDeviceStop(device, proc)) goto destroyProc;
+    uint64_t stopNs = timed ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+    if (!ready) {
+        error = "cannot write READY";
+        goto destroyProc;
+    }
     switch (result) {
         case Complete: error = NULL; break;
         case Silent: error = "no signal from Live; check playback and system audio permission"; break;
@@ -216,7 +279,7 @@ static const char *capture(unsigned seconds) {
         case BadSample: error = "nonfinite Live sample"; break;
         default: error = "incomplete Live capture (timeout)"; break;
     }
-    if (!error && (liveProcess() != process || !inputFormat(tap, device, &format) ||
+    if (!error && (liveProcess(&finalPID) != process || finalPID != pid || !inputFormat(tap, device, &format) ||
         format.mSampleRate != c.rate || !!(format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != c.planar))
         error = "Live process or audio format changed";
 destroyProc:
@@ -226,17 +289,24 @@ destroyDevice:
 destroyTap:
     if (AudioHardwareDestroyProcessTap(tap)) error = "cannot destroy Live tap";
     if (error) return error;
+    char line[192];
+    int length = timed ? formatTiming(line, sizeof(line), &c, base, startNs, stopNs, pid) : 0;
+    if (timed && !length) return "invalid Live capture timing";
     WaveHeader wav = header(c.rate, c.target);
-    return sendBytes(&wav, sizeof(wav)) && sendBytes(pcm, wav.bytes) ? NULL : "cannot write WAV to pipe";
+    if (!sendBytes(STDOUT_FILENO, &wav, sizeof(wav)) || !sendBytes(STDOUT_FILENO, pcm, wav.bytes))
+        return "cannot write WAV to pipe";
+    if (timed && !sendBytes(STDERR_FILENO, line, length)) return "cannot write TIMING";
+    return NULL;
 }
 
 static int selfTest(void);
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--test")) return selfTest();
-    unsigned seconds = argc == 2 ? duration(argv[1]) : 0;
+    bool timed;
+    unsigned seconds = parseCapture(argc, argv, &timed);
     if (!seconds) {
-        fputs("usage: kalfa-capture <seconds: 1-12> | --test\n", stderr);
+        fputs("usage: kalfa-capture [--timed] <seconds: 1-12> | --test\n", stderr);
         return 2;
     }
     if (!outputIsPipe()) {
@@ -247,7 +317,7 @@ int main(int argc, char **argv) {
     signal(SIGALRM, SIG_DFL);
     alarm(seconds + 10); // Backstop for blocked HAL calls or a stalled reader.
     @autoreleasepool {
-        const char *error = capture(seconds);
+        const char *error = capture(seconds, timed);
         if (error) fprintf(stderr, "kalfa-capture: %s\n", error);
         return error != NULL;
     }
@@ -257,6 +327,16 @@ int main(int argc, char **argv) {
 static int selfTest(void) {
     CHECK(duration("1") == 1 && duration("12") == 12 && !duration("13") && !duration("0"));
     CHECK(!duration("01") && !duration("+1") && !duration("1.5") && !duration("1 ") && !duration(""));
+    bool timed;
+    char *args[] = {"kalfa-capture", "--timed", "12", "extra"};
+    CHECK(parseCapture(3, args, &timed) == 12 && timed);
+    CHECK(!parseCapture(2, args, &timed) && !parseCapture(4, args, &timed));
+    args[2] = "13";
+    CHECK(!parseCapture(3, args, &timed));
+    args[2] = "--test";
+    CHECK(!parseCapture(3, args, &timed));
+    args[1] = "1";
+    CHECK(parseCapture(2, args, &timed) == 1 && !timed && !parseCapture(3, args, &timed));
     AudioStreamBasicDescription f = {48000, kAudioFormatLinearPCM, kAudioFormatFlagsNativeFloatPacked,
                                      8, 1, 8, 2, 32, 0};
     CHECK(validFormat(f));
@@ -311,6 +391,40 @@ static int selfTest(void) {
     CHECK(append(&p, planes, &t) == BadBuffer);
     pair.buffers[1].mDataByteSize = 8;
     CHECK(append(&p, planes, &t) == Complete && pcm[1] == 16384 && pcm[2] == INT16_MAX);
+    // A 24 MHz host clock, with a larger early deviation than the late final packet.
+    // Only one of the final two frames fits. Use times beyond exact double precision.
+    int16_t samples[12] = {0};
+    Capture q = {.pcm = samples, .target = 5, .rate = 48000, .ticksPerFrame = 500};
+    t.mHostTime = 0;
+    CHECK(append(&q, &in, &t) == BadTime);
+    t.mHostTime = UINT64_C(240000000000000000);
+    t.mFlags |= kAudioTimeStampRateScalarValid;
+    t.mRateScalar = NAN;
+    CHECK(append(&q, &in, &t) == BadTime);
+    t.mRateScalar = 1;
+    CHECK(append(&q, &in, &t) == Collecting);
+    t.mSampleTime += 2;
+    t.mHostTime += 760;
+    CHECK(append(&q, &in, &t) == Collecting);
+    t.mSampleTime += 2;
+    t.mHostTime += 1360;
+    CHECK(append(&q, &in, &t) == Complete && q.lastCount == 1 && samples[10] == 0);
+    mach_timebase_info_data_t base = {125, 3};
+    uint64_t start = UINT64_C(10000000000000000000), stop = start + 200000;
+    char line[192];
+    CHECK(formatTiming(line, sizeof(line), &q, base, start, stop, 42));
+    CHECK(!strcmp(line, "TIMING {\"firstNs\":\"10000000000000000000\",\"endNs\":\"10000000000000109166\","
+                        "\"rate\":48000,\"frames\":5,\"maxDriftNs\":10000,\"pid\":42}\n"));
+    CHECK(!formatTiming(line, 8, &q, base, start, stop, 42));
+    CHECK(!formatTiming(line, sizeof(line), &q, base, start, stop, 0));
+    CHECK(!formatTiming(line, sizeof(line), &q, base, start, start + 1, 42));
+    CHECK(!formatTiming(line, sizeof(line), &q, base, stop, stop + 1, 42));
+    base.denom = 0;
+    CHECK(!formatTiming(line, sizeof(line), &q, base, start, stop, 42));
+    base.numer = base.denom = 1;
+    q.lastHost = UINT64_MAX - 1000;
+    q.firstHost = q.lastHost - 2120;
+    CHECK(!formatTiming(line, sizeof(line), &q, base, q.firstHost, UINT64_MAX, 42));
     Capture silent = {.pcm = pcm, .target = 2, .rate = 48000, .ticksPerFrame = 1};
     input[1] = INFINITY;
     CHECK(append(&silent, &in, &t) == BadSample);

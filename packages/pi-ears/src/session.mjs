@@ -4,7 +4,10 @@ import { prepare } from './audio.mjs'
 
 // Capture is user-initiated. No model-callable file reader, always-on tap, or
 // audio in Pi's session messages. Providers may retry the same network request.
+const sessions = new WeakMap()
+
 export function listener(pi) {
+  if (sessions.has(pi)) return sessions.get(pi)
   let active
   function clear() {
     const job = active
@@ -21,7 +24,10 @@ export function listener(pi) {
     if (!next) ctx.ui.notify('Audio not attached: request or model changed.', 'error')
     return next
   })
-  return async function listen(ctx, source, question) {
+  sessions.set(pi, listen)
+  return listen
+
+  async function listen(ctx, source, question, quality = 'pcm') {
     if (active || !ctx.isIdle()) throw new Error('Wait for Pi to finish before listening')
     if (!supportsAudio(ctx.model)) throw new Error('Select GPT-6.3 Astra on OpenAI or OpenAI Codex')
     const controller = new AbortController()
@@ -32,7 +38,7 @@ export function listener(pi) {
     controller.signal.addEventListener('abort', () => clearTimeout(timer), { once: true })
     try {
       const wavs = await source(controller.signal)
-      const { clips, seconds } = await prepare(wavs, controller.signal)
+      const { clips, seconds } = await prepare(wavs, controller.signal, quality)
       controller.signal.throwIfAborted()
       if (!ctx.isIdle() || ctx.sessionManager.getSessionId() !== job.session) throw new Error('Session changed')
       const kind = clips.length === 2 ? 'two loudness-matched clips, A then B' : 'one clip'

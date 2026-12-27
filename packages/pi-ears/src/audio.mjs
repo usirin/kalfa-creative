@@ -76,6 +76,10 @@ async function ffmpeg(input, args, signal) {
   })
 }
 
+export async function loudness(wav, signal) {
+  return levels(pcm(wav), signal)
+}
+
 async function levels(input, signal) {
   const { log } = await ffmpeg(input, ['-af', 'ebur128=framelog=verbose:peak=true', '-f', 'null'], signal)
   const lufs = Number(/Integrated loudness:\s+I:\s+([-\d.]+) LUFS/.exec(log)?.[1])
@@ -85,7 +89,8 @@ async function levels(input, signal) {
 }
 
 // One static gain for each entire take. No compression or independent section normalization.
-export async function prepare(wavs, signal) {
+export async function prepare(wavs, signal, quality = 'mp3') {
+  if (!['mp3', 'pcm'].includes(quality)) throw new Error('Unknown audio format')
   if (![1, 2].includes(wavs.length)) throw new Error('Choose one or two clips')
   const inputs = wavs.map(pcm)
   if (inputs.length === 2 && Math.abs(inputs[0].seconds - inputs[1].seconds) > 0.001) {
@@ -96,6 +101,29 @@ export async function prepare(wavs, signal) {
   const clips = []
   for (const [i, input] of inputs.entries()) {
     const gain = target - readings[i].lufs
+    if (quality === 'pcm') {
+      // No lossy codec. Preserve sample rate up to 48 kHz. Emit a minimal WAV
+      // rather than FFmpeg's non-seekable header with an unknown data length.
+      const rate = Math.min(input.rate, 48000)
+      const { data } = await ffmpeg(input, ['-af', `volume=${gain}dB`, '-ar', String(rate), '-f', 's16le'], signal)
+      const stride = input.channels * 2
+      if (!data.length || data.length % stride || Math.abs(data.length / stride - input.seconds * rate) > 1.01) {
+        throw new Error('Incomplete PCM conversion')
+      }
+      const header = Buffer.alloc(44)
+      header.write('RIFF'); header.writeUInt32LE(36 + data.length, 4); header.write('WAVEfmt ', 8)
+      header.writeUInt32LE(16, 16); header.writeUInt16LE(1, 20); header.writeUInt16LE(input.channels, 22)
+      header.writeUInt32LE(rate, 24); header.writeUInt32LE(rate * stride, 28)
+      header.writeUInt16LE(stride, 32); header.writeUInt16LE(16, 34)
+      header.write('data', 36); header.writeUInt32LE(data.length, 40)
+      const wav = Buffer.concat([header, data])
+      const checked = await loudness(wav, signal)
+      if (checked.peak > -0.5 || Math.abs(checked.lufs - target) > 0.2) {
+        throw new Error('PCM headroom or loudness could not be verified')
+      }
+      clips.push({ mime: 'audio/wav', data: wav })
+      continue
+    }
     const { data } = await ffmpeg(input, ['-af', `volume=${gain}dB`, '-ar', '48000', '-codec:a', 'libmp3lame',
       '-b:a', '256k', '-write_xing', '0', '-id3v2_version', '0', '-f', 'mp3'], signal)
     if (!data.length || data.length > 1_000_000) throw new Error('Unexpected encoded length')

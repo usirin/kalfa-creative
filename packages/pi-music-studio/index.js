@@ -1,11 +1,10 @@
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
-import { fileURLToPath } from 'node:url'
+import { liveOutput } from '../ableton-mcp/src/process-audio.mjs'
 import { listener } from '../pi-ears/src/session.mjs'
+import { registerTakes } from './src/takes.mjs'
 
-const binary = fileURLToPath(new URL('../ableton-mcp/dist/kalfa-capture', import.meta.url))
 export default function studio(pi) {
   const listen = listener(pi)
+  registerTakes(pi, listen)
   pi.registerCommand('jam', {
     description: 'Send 1–12 seconds of Ableton playback to OpenAI: /jam 8 | What fights the kick?',
     async handler(args, ctx) {
@@ -17,13 +16,7 @@ export default function studio(pi) {
       await listen(ctx, async signal => {
         ctx.ui.setStatus('kalfa', `Listening to Live · ${seconds}s`)
         try {
-          const { stdout } = await promisify(execFile)(binary, [String(seconds)], {
-            encoding: 'buffer', maxBuffer: 24 * 1024 * 1024, timeout: (seconds + 6) * 1000, signal,
-          })
-          return [stdout]
-        } catch (e) {
-          if (e.code === 'ENOENT') throw new Error('Build the macOS capture helper with npm run build:capture first')
-          throw e
+          return [await liveOutput(seconds, signal)]
         } finally { ctx.ui.setStatus('kalfa', undefined) }
       }, question || 'Describe the groove, one moment that works, and one musical change to try next.')
     },
