@@ -1,0 +1,16 @@
+node_modules/
+dist/
+coverage/
+.env*
+.DS_Store
+*.log
+*.wav
+*.aif
+*.aiff
+*.flac
+*.mp3
+*.m4a
+*.als
+*.asd
+*.mid
+*.midi

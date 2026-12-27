@@ -1,0 +1,7 @@
+{
+  "name": "@kalfa-music/ableton-mcp",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "license": "MIT"
+}

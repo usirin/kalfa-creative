@@ -1,0 +1,11 @@
+{
+  "name": "kalfa-music",
+  "private": true,
+  "license": "MIT",
+  "workspaces": ["packages/*"],
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test",
+    "probe": "node packages/pi-ears/scripts/probe.mjs"
+  }
+}
